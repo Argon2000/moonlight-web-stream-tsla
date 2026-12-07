@@ -1,0 +1,65 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build for Linux
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: 🛠️ The Ultimate Patch (2025 Golden Nightly)
+      shell: bash
+      run: |
+        echo '[toolchain]' > rust-toolchain.toml
+        echo 'channel = "nightly-2025-05-01"' >> rust-toolchain.toml
+        if [ -f "moonlight-common/src/lib.rs" ]; then
+          sed -i '1i #![allow(incomplete_features)]\n#![feature(generic_arg_infer)]' moonlight-common/src/lib.rs
+        fi
+
+    - name: Install Frontend Dependencies
+      working-directory: ./moonlight-web/web-server
+      run: npm install
+
+    - name: Run Frontend Build ONLY
+      shell: pwsh
+      run: |
+        $content = Get-Content buildAll.ps1 -Raw
+        $frontendOnly = $content -replace '(?s)foreach\(\$target in \$targets\).*', ''
+        Set-Content buildAll-Frontend.ps1 $frontendOnly
+        ./buildAll-Frontend.ps1
+
+    - name: Build Backend (Cargo Build)
+      run: cargo build --release
+
+    - name: Package Artifacts (Linux)
+      shell: bash
+      run: |
+        mkdir ./release-files
+        cp -r finalOutput/static ./release-files/
+        cp target/release/streamer ./release-files/ 2>/dev/null || true
+        cp target/release/web-server ./release-files/ 2>/dev/null || true
+        tar -czvf ./moonlight-linux.tar.gz -C ./release-files .
+
+    - name: Upload to GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: moonlight-linux.tar.gz
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
