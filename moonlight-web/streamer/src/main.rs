@@ -170,7 +170,7 @@ async fn main() {
         .await;
 
     // Try to use localhost if Sunshine is reachable locally (avoids DNS + NAT hairpin)
-    let host_address = match try_localhost(host_http_port).await {
+    let host_address = match try_localhost(&host_address, host_http_port).await {
         Some(local) => {
             info!("[Stream] Using local address {local} instead of {host_address}");
             // Loopback has no path-MTU concern, so use the standard Moonlight
@@ -1189,7 +1189,12 @@ impl StreamConnection {
 /// Probe whether Sunshine is reachable on localhost (same machine) or LAN address.
 /// Returns the working local address if found, or None to fall back to the configured address.
 /// Uses a very short timeout so this adds negligible delay when Sunshine is remote.
-async fn try_localhost(http_port: u16) -> Option<String> {
+///
+/// A listener on 127.0.0.1 is only used when it is the same host the entry
+/// points at: when this machine itself runs a Sunshine (e.g. as a fallback
+/// host), a host entry targeting a remote PC must not be redirected to it.
+/// Both are identified by the uniqueid in their serverinfo response.
+async fn try_localhost(host_address: &str, http_port: u16) -> Option<String> {
     use std::time::Duration;
     use tokio::net::TcpStream;
     use tokio::time::timeout;
@@ -1198,9 +1203,38 @@ async fn try_localhost(http_port: u16) -> Option<String> {
 
     // Try 127.0.0.1 first (same machine)
     let addr = format!("127.0.0.1:{http_port}");
-    if timeout(probe_timeout, TcpStream::connect(&addr)).await.ok()?.is_ok() {
-        return Some("127.0.0.1".to_string());
+    if timeout(probe_timeout, TcpStream::connect(&addr))
+        .await
+        .ok()?
+        .is_err()
+    {
+        return None;
     }
 
-    None
+    // A Sunshine answers on loopback. Only substitute the address when its
+    // serverinfo uniqueid matches the recorded host's — otherwise the stream
+    // would silently connect to the wrong machine.
+    let mut local_host =
+        ReqwestMoonlightHost::new("127.0.0.1".to_string(), http_port, None).ok()?;
+    let mut remote_host =
+        ReqwestMoonlightHost::new(host_address.to_string(), http_port, None).ok()?;
+
+    let fetch_timeout = Duration::from_secs(3);
+    let (local_id, remote_id) = tokio::join!(
+        timeout(fetch_timeout, local_host.unique_id()),
+        timeout(fetch_timeout, remote_host.unique_id()),
+    );
+
+    match (local_id, remote_id) {
+        (Ok(Ok(local_id)), Ok(Ok(remote_id))) if local_id == remote_id => {
+            Some("127.0.0.1".to_string())
+        }
+        (Ok(Ok(local_id)), Ok(Ok(remote_id))) => {
+            info!(
+                "[Stream] loopback Sunshine uniqueid {local_id} differs from host {host_address} uniqueid {remote_id}, not using localhost"
+            );
+            None
+        }
+        _ => None,
+    }
 }
